@@ -5,6 +5,7 @@ from sklearn.metrics.pairwise import cosine_similarity
 import numpy as np
 import sys
 import os
+st.set_page_config(page_title="FinBot 💬", page_icon="🤖", layout="wide")
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from utils.text_preprocessing import preprocess_text
@@ -57,7 +58,6 @@ def get_bot_response(user_query, threshold=0.6):
 # -----------------------------
 # Streamlit UI
 # -----------------------------
-st.set_page_config(page_title="FinBot", page_icon="💬")
 st.title("💬 FinBot – Mutual Fund & Banking Chatbot")
 
 st.write("Ask me about SIPs, mutual funds, NAV, KYC, or account opening!")
@@ -92,6 +92,21 @@ import sys
 import random
 from datetime import datetime
 from sklearn.metrics.pairwise import cosine_similarity
+import huggingface_hub as _hf_hub  # compatibility shim for older/newer hf_hub API
+
+# Provide compatibility aliases for APIs expected by some sentence-transformers / transformers
+# releases. This avoids import errors when hf_hub surface changed between versions.
+if not hasattr(_hf_hub, "cached_download"):
+    if hasattr(_hf_hub, "hf_hub_download"):
+        _hf_hub.cached_download = _hf_hub.hf_hub_download
+
+if not hasattr(_hf_hub, "list_repo_tree"):
+    # newer hf_hub exposes list_repo_files/snapshot functionality; map if available
+    if hasattr(_hf_hub, "list_repo_files"):
+        _hf_hub.list_repo_tree = _hf_hub.list_repo_files
+    elif hasattr(_hf_hub, "ls_repo"):
+        _hf_hub.list_repo_tree = _hf_hub.ls_repo
+
 from sentence_transformers import SentenceTransformer
 from typing import Optional
 
@@ -103,11 +118,26 @@ except Exception:
     from text_preprocessing import preprocess_text
 
 # -----------------------------
+# Offline / local model support
+# -----------------------------
+# If FINBOT_OFFLINE=1 is set in the environment we will refuse to download
+# models from the internet. Instead, the app will look for a local SBERT
+# model under `models/sbert`. This helps run the app fully locally (no
+# external downloads) when the required files are available.
+FINBOT_OFFLINE = os.environ.get("FINBOT_OFFLINE") == "1"
+if FINBOT_OFFLINE:
+    # Prevent huggingface/transformers from attempting downloads
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+# -----------------------------
 # Configs
 # -----------------------------
 SBERT_MODEL_NAME = "all-MiniLM-L6-v2"
 GLOBAL_THRESHOLD = 0.65
-RELAXED_THRESHOLD = 0.55
+RELAXED_THRESHOLD = 0.50
+# Extra relaxed acceptance when a strong domain keyword is present (short queries)
+KEYWORD_THRESHOLD = 0.30
 INTENT_CONF_THRESHOLD = 0.6
 DB_PATH = os.path.join(os.path.dirname(__file__), "..", "chat_history.db")
 
@@ -241,32 +271,93 @@ def delete_session(session_id: str):
 # -----------------------------
 @st.cache_resource
 def load_resources():
-    df = pd.read_csv(os.path.join("data", "faq_dataset.csv"))
-    df.columns = [c.strip() for c in df.columns]
+    # Resolve project root (one directory above this app folder) and use absolute paths
+    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    # Allow dataset override via env; otherwise prefer mutual_fund_faqs_preprocessed.csv when present
+    env_dataset = os.environ.get("FINBOT_DATASET")
+    preferred = os.path.join(project_root, "data", "mutual_fund_faqs_preprocessed.csv")
+    fallback = os.path.join(project_root, "data", "faq_dataset.csv")
+    data_path = env_dataset if env_dataset else (preferred if os.path.exists(preferred) else fallback)
+    df = pd.read_csv(data_path)
+    # normalize columns to lowercase for consistency
+    df.columns = [c.strip().lower() for c in df.columns]
     if "cleaned" not in df.columns:
-        df["cleaned"] = df["question"].astype(str).apply(preprocess_text)
+        # support alt naming ('query' -> 'question')
+        if "question" not in df.columns and "query" in df.columns:
+            df["question"] = df["query"]
+        df["cleaned"] = df.get("question", df.iloc[:, 0]).astype(str).apply(preprocess_text)
 
-    sbert = SentenceTransformer(SBERT_MODEL_NAME)
-    faq_emb = sbert.encode(df["cleaned"].tolist(), convert_to_tensor=True).cpu().numpy()
+    # Load optional TF-IDF + intent models (if previously trained)
+    tfidf = None
+    intent_model = None
+    # Resolve model paths and report existence for easier debugging when Streamlit's
+    # working directory differs from the project root.
+    tfidf_path = os.path.join(project_root, "models", "tfidf_vectorizer.pkl")
+    intent_path = os.path.join(project_root, "models", "intent_classifier.pkl")
+    print(f"DEBUG: TFIDF path={tfidf_path}, exists={os.path.exists(tfidf_path)}")
+    print(f"DEBUG: Intent path={intent_path}, exists={os.path.exists(intent_path)}")
+    try:
+        tfidf = joblib.load(tfidf_path)
+        intent_model = joblib.load(intent_path)
+    except Exception as e:
+        # Print exception to Streamlit logs for diagnosis and continue with None
+        print(f"DEBUG: Failed to load TF-IDF/intent models: {e}")
+        tfidf = None
+        intent_model = None
 
+    # Try to load SBERT: prefer local copy in models/sbert when available.
+    local_sbert_path = os.path.join(project_root, "models", "sbert")
+    sbert = None
+    USE_SBERT = False
+    if os.path.isdir(local_sbert_path):
+        try:
+            sbert = SentenceTransformer(local_sbert_path)
+            USE_SBERT = True
+        except Exception as e:
+            if FINBOT_OFFLINE:
+                raise RuntimeError(
+                    f"FINBOT_OFFLINE=1 and local SBERT model load failed: {e}\n"
+                    "Place a valid SentenceTransformer model in models/sbert to run offline."
+                )
+    if sbert is None:
+        if FINBOT_OFFLINE:
+            # If offline and we couldn't load local SBERT, ensure TF-IDF exists
+            if tfidf is None:
+                raise RuntimeError(
+                    "FINBOT_OFFLINE=1 but no local SBERT model found at models/sbert and no TF-IDF model available.\n"
+                    "Place models in the `models/` folder or unset FINBOT_OFFLINE."
+                )
+        else:
+            try:
+                sbert = SentenceTransformer(SBERT_MODEL_NAME)
+                USE_SBERT = True
+            except Exception:
+                sbert = None
+                USE_SBERT = False
+
+    # Prepare FAQ index: either SBERT embeddings (numpy) or TF-IDF vectors (sparse matrix)
+    if USE_SBERT and sbert is not None:
+        faq_emb = sbert.encode(df["cleaned"].tolist(), convert_to_tensor=True).cpu().numpy()
+    else:
+        if tfidf is not None:
+            faq_emb = tfidf.transform(df["cleaned"].tolist())
+        else:
+            faq_emb = None
+
+    # Build per-intent index (prefer SBERT embeddings if available, otherwise store TF-IDF text lists)
     intent_index = {}
     if "intent" in df.columns:
         for intent_name, group in df.groupby("intent"):
             texts = group["cleaned"].tolist()
-            emb = sbert.encode(texts, convert_to_tensor=True).cpu().numpy()
-            intent_index[intent_name] = {"df_idx": group.index.to_list(), "embeddings": emb}
+            if USE_SBERT and sbert is not None:
+                emb = sbert.encode(texts, convert_to_tensor=True).cpu().numpy()
+                intent_index[intent_name] = {"df_idx": group.index.to_list(), "embeddings": emb}
+            else:
+                intent_index[intent_name] = {"df_idx": group.index.to_list(), "texts": texts}
 
-    tfidf = None
-    intent_model = None
-    try:
-        tfidf = joblib.load(os.path.join("models", "tfidf_vectorizer.pkl"))
-        intent_model = joblib.load(os.path.join("models", "intent_classifier.pkl"))
-    except Exception:
-        pass
+    return sbert, df, faq_emb, intent_index, tfidf, intent_model, USE_SBERT
 
-    return sbert, df, faq_emb, intent_index, tfidf, intent_model
-
-sbert_model, df, faq_embeddings, intent_index, tfidf_model, intent_clf = load_resources()
+sbert_model, df, faq_embeddings, intent_index, tfidf_model, intent_clf, USE_SBERT = load_resources()
 
 # -----------------------------
 # Helper Keywords
@@ -331,30 +422,91 @@ def get_bot_response(user_query: str, context: Optional[list] = None):
             return "Sure! " + answer, 1.0, last_intent, 1.0
 
     cleaned_query = preprocess_text(user_query)
+
+    # Keyword-focused fast path for very short queries (e.g., "what is nav")
+    # This narrows search to FAQs containing the keyword and uses a lower threshold.
+    keyword_list = [
+        "nav", "sip", "kyc", "mutual fund", "elss", "equity", "debt",
+        "redemption", "repurchase", "subscription", "expense ratio", "beta",
+        "holding period return", "hpr", "cagr"
+    ]
+    q_lower = user_query.lower()
+    for kw in keyword_list:
+        if kw in q_lower:
+            mask = df.get("question", df.iloc[:, 0]).astype(str).str.lower().str.contains(kw, na=False)
+            subset_df = df[mask]
+            if not subset_df.empty:
+                if USE_SBERT and sbert_model is not None:
+                    user_emb_kw = sbert_model.encode([cleaned_query], convert_to_tensor=True).cpu().numpy().reshape(-1)
+                    emb_kw = sbert_model.encode(subset_df["cleaned"].tolist(), convert_to_tensor=True).cpu().numpy()
+                    idxs_kw, sims_kw = semantic_search_top(user_emb_kw, emb_kw, topk=1)
+                    best_sim_kw = float(sims_kw[0])
+                    best_idx_kw = subset_df.index[int(idxs_kw[0])]
+                else:
+                    if tfidf_model is not None:
+                        user_vec_kw = tfidf_model.transform([cleaned_query])
+                        subset_vecs_kw = tfidf_model.transform(subset_df["cleaned"].tolist())
+                        sims_kw = cosine_similarity(user_vec_kw, subset_vecs_kw)[0]
+                        best_local_kw = int(np.argmax(sims_kw))
+                        best_sim_kw = float(sims_kw[best_local_kw])
+                        best_idx_kw = subset_df.index[best_local_kw]
+                    else:
+                        best_sim_kw, best_idx_kw = 0.0, None
+                if best_idx_kw is not None and best_sim_kw >= KEYWORD_THRESHOLD:
+                    ans_kw = df.loc[best_idx_kw, "answer"]
+                    intent_kw = df.loc[best_idx_kw, "intent"] if "intent" in df.columns else None
+                    return make_conversational(ans_kw, intent_kw), best_sim_kw, intent_kw, 1.0
     intent_name, intent_conf = predict_intent_tfidf(user_query)
     threshold = GLOBAL_THRESHOLD - 0.05 if context else GLOBAL_THRESHOLD
 
+    # First try intent-constrained search
     if intent_name and intent_conf >= INTENT_CONF_THRESHOLD and intent_name in intent_index:
         group = intent_index[intent_name]
-        user_emb = sbert_model.encode([cleaned_query], convert_to_tensor=True).cpu().numpy().reshape(-1)
-        idxs, sims = semantic_search_top(user_emb, group["embeddings"], topk=1)
-        best_sim = float(sims[0])
-        best_idx = group["df_idx"][int(idxs[0])]
-        if best_sim >= threshold:
-            ans = df.loc[best_idx, "answer"]
-            return make_conversational(ans, intent_name), best_sim, intent_name, intent_conf
+        # If SBERT available, use SBERT embeddings for high-quality semantic search
+        if USE_SBERT and sbert_model is not None and "embeddings" in group:
+            user_emb = sbert_model.encode([cleaned_query], convert_to_tensor=True).cpu().numpy().reshape(-1)
+            idxs, sims = semantic_search_top(user_emb, group["embeddings"], topk=1)
+            best_sim = float(sims[0])
+            best_idx = group["df_idx"][int(idxs[0])]
+            if best_sim >= threshold:
+                ans = df.loc[best_idx, "answer"]
+                return make_conversational(ans, intent_name), best_sim, intent_name, intent_conf
+        else:
+            # Fall back to TF-IDF similarity within the intent group if TF-IDF model exists
+            if tfidf_model is not None and "texts" in group:
+                user_vec = tfidf_model.transform([cleaned_query])
+                subset_texts = group["texts"]
+                subset_vecs = tfidf_model.transform(subset_texts)
+                sims = cosine_similarity(user_vec, subset_vecs)[0]
+                best_local = int(np.argmax(sims))
+                best_sim = float(sims[best_local])
+                best_idx = group["df_idx"][best_local]
+                if best_sim >= threshold:
+                    ans = df.loc[best_idx, "answer"]
+                    return make_conversational(ans, intent_name), best_sim, intent_name, intent_conf
 
-    user_emb_g = sbert_model.encode([cleaned_query], convert_to_tensor=True).cpu().numpy().reshape(-1)
-    idxs_g, sims_g = semantic_search_top(user_emb_g, faq_embeddings, topk=1)
-    best_sim = float(sims_g[0])
-    best_idx = int(idxs_g[0])
+    # Global (intent-agnostic) search: try SBERT first, otherwise TF-IDF
+    best_sim = 0.0
+    best_idx = None
+    if USE_SBERT and sbert_model is not None and faq_embeddings is not None:
+        user_emb_g = sbert_model.encode([cleaned_query], convert_to_tensor=True).cpu().numpy().reshape(-1)
+        idxs_g, sims_g = semantic_search_top(user_emb_g, faq_embeddings, topk=1)
+        best_sim = float(sims_g[0])
+        best_idx = int(idxs_g[0])
+    else:
+        if tfidf_model is not None and faq_embeddings is not None:
+            user_vec_g = tfidf_model.transform([cleaned_query])
+            sims_all = cosine_similarity(user_vec_g, faq_embeddings)[0]
+            best_local = int(np.argmax(sims_all))
+            best_sim = float(sims_all[best_local])
+            best_idx = int(best_local)
 
-    if best_sim >= threshold:
+    if best_idx is not None and best_sim >= threshold:
         ans = df.loc[best_idx, "answer"]
         intent_name = df.loc[best_idx, "intent"]
         return make_conversational(ans, intent_name), best_sim, intent_name, intent_conf
 
-    if is_finance_query(user_query) and best_sim >= RELAXED_THRESHOLD:
+    if is_finance_query(user_query) and best_idx is not None and best_sim >= RELAXED_THRESHOLD:
         ans = df.loc[best_idx, "answer"]
         intent_name = df.loc[best_idx, "intent"]
         return make_conversational(ans, intent_name), best_sim, intent_name, intent_conf
@@ -396,7 +548,6 @@ def make_conversational(answer: str, intent: Optional[str] = None) -> str:
 # -----------------------------
 # Streamlit UI
 # -----------------------------
-st.set_page_config(page_title="FinBot 💬", page_icon="🤖", layout="wide")
 
 # Initialize session state
 if "current_session_id" not in st.session_state:
@@ -470,6 +621,8 @@ with st.sidebar:
 # Main Chat Area
 st.title("💬 FinBot – Mutual Fund & Banking Chatbot")
 st.write("Ask me about SIPs, mutual funds, NAV, KYC, or account opening!")
+backend_label = "SBERT" if USE_SBERT else ("TF-IDF" if tfidf_model is not None else "Simple")
+st.caption(f"Embedding backend: {backend_label} | Offline mode: {'ON' if os.environ.get('FINBOT_OFFLINE')=='1' else 'OFF'}")
 
 # Display chat history
 chat_container = st.container()
