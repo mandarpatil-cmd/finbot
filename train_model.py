@@ -31,29 +31,64 @@ from sklearn.linear_model import LogisticRegression
 import joblib
 from utils.text_preprocessing import preprocess_text
 import os
+import argparse
 
-DATA_PATH = os.path.join("data", "faq_dataset.csv")
+DEFAULT_DATA_PATH = os.path.join("data", "faq_dataset.csv")
 MODEL_DIR = "models"
 os.makedirs(MODEL_DIR, exist_ok=True)
 
-df = pd.read_csv(DATA_PATH)
-if 'cleaned' not in df.columns:
-    df['cleaned'] = df['question'].astype(str).apply(preprocess_text)
 
-# ensure intent column exists
-if 'intent' not in df.columns:
-    raise ValueError("Dataset must contain an 'intent' column to train intent classifier.")
+def load_dataset(path: str) -> pd.DataFrame:
+    df = pd.read_csv(path)
+    # normalize column names to lowercase
+    df.columns = [c.strip().lower() for c in df.columns]
+    # map alternate column names if needed
+    if "question" not in df.columns:
+        if "query" in df.columns:
+            df["question"] = df["query"]
+        elif "questions" in df.columns:
+            df["question"] = df["questions"]
+        elif "Question" in df.columns:
+            # just in case mixed case sneaks in, though we lowercased above
+            df["question"] = df["Question"]
+    if "answer" not in df.columns and "answers" in df.columns:
+        df["answer"] = df["answers"]
 
-tfidf = TfidfVectorizer(ngram_range=(1,2), max_features=5000)
-X = tfidf.fit_transform(df['cleaned'])
-y = df['intent']
+    if "intent" not in df.columns:
+        raise ValueError("Dataset must contain an 'intent' column to train intent classifier.")
 
-clf = LogisticRegression(max_iter=2000)
-clf.fit(X, y)
+    if "cleaned" not in df.columns:
+        if "question" not in df.columns:
+            raise ValueError("Dataset must contain a 'question' (or 'query') column.")
+        df["cleaned"] = df["question"].astype(str).apply(preprocess_text)
+    return df
 
-# save
-joblib.dump(tfidf, os.path.join(MODEL_DIR, "tfidf_vectorizer.pkl"))
-joblib.dump(clf, os.path.join(MODEL_DIR, "intent_classifier.pkl"))
 
-print("✅ Trained and saved TF-IDF + intent classifier to /models")
+def main():
+    parser = argparse.ArgumentParser(description="Train TF-IDF + intent classifier for FinBot")
+    parser.add_argument("--data", dest="data_path", default=os.environ.get("FINBOT_DATASET", DEFAULT_DATA_PATH),
+                        help="Path to CSV dataset (default: data/faq_dataset.csv or FINBOT_DATASET env)")
+    parser.add_argument("--max_features", type=int, default=5000, help="Max TF-IDF features")
+    parser.add_argument("--ngrams", type=int, nargs=2, default=[1, 2], help="ngram range, e.g., 1 2")
+    args = parser.parse_args()
+
+    print(f"📄 Using dataset: {args.data_path}")
+    df = load_dataset(args.data_path)
+
+    tfidf = TfidfVectorizer(ngram_range=tuple(args.ngrams), max_features=args.max_features)
+    X = tfidf.fit_transform(df['cleaned'])
+    y = df['intent']
+
+    clf = LogisticRegression(max_iter=2000)
+    clf.fit(X, y)
+
+    # save
+    joblib.dump(tfidf, os.path.join(MODEL_DIR, "tfidf_vectorizer.pkl"))
+    joblib.dump(clf, os.path.join(MODEL_DIR, "intent_classifier.pkl"))
+
+    print("✅ Trained and saved TF-IDF + intent classifier to /models")
+
+
+if __name__ == "__main__":
+    main()
 
