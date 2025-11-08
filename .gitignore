@@ -39,6 +39,8 @@ chat_history.db
 
 # Models (optional - if models are too large, exclude them)
 # models/*.pkl
+# Exclude locally cached SBERT model weights (large binaries); use script to fetch or Git LFS.
+models/sbert/
 
 # IDE
 .vscode/
